@@ -44,6 +44,7 @@ struct default_config {
     static_assert(NUM_PAGES == 13, "NUM_PAGES must be 13");
 
     static constexpr bool TIMING_RECORD_ENABLED = false;
+    static constexpr bool TIMING_USE_GLOBALTIMER = true;
 
     static constexpr bool GMEM_SPIN_LOOP_SLEEP_NANOS = 20;
 

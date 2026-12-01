@@ -4,11 +4,13 @@
 Reads a megakernel timing pickle produced by ``diff_test.py outfile=...`` or
 custom timing scripts (both with and without ``torch`` installed) and writes a
 zero-dependency HTML5 ``<canvas>`` timeline viewer with:
+- Three-way warp-level separation (Loader warp, Consumer warps, Storer warp) per SM,
+  plus a live toggle to a compact 1-lane-per-SM view
 - Full multi-layer timeline by default (or filtered via ``--layers``)
 - Continuous X/Y zoom, pan, rubber-band box zoom, and overview minimap
 - Okabe-Ito / Paul Tol color-blind-friendly light & dark palettes
 - Distinctive 45-degree dashed/hatched ``gwait`` stall pattern
-- Click-to-toggle and double-click-to-solo operator pills
+- Click-to-toggle and double-click-to-solo operator & warp-lane pills
 """
 
 from __future__ import annotations
@@ -27,11 +29,17 @@ import numpy as np
 # Default timing slots from Megakernels / ThunderKittens built-in profiler
 DEFAULT_CTRL_START = 0
 DEFAULT_CTRL_END = 4
+DEFAULT_LOADER_START = 5
+DEFAULT_LOADER_END = 6
+DEFAULT_STORER_START = 9
 DEFAULT_STORER_END = 10
 DEFAULT_C0_START = 11
+DEFAULT_C0_END = 12
 DEFAULT_AT_GMEM_WAIT = 44
 DEFAULT_DONE_GMEM_WAIT = 45
 DEFAULT_GLOBAL_NS = 68
+DEFAULT_TIMER_META_SLOT = 127
+TIMER_META_GLOBALTIMER_NS = 0x4E53544D  # 'NSTM'
 
 OP_DEFS: dict[int, tuple[str, str, str]] = {
     1: ("RMS_QKV_RoPE", "QKV", "--op-1"),
@@ -143,51 +151,93 @@ def load_timings_pickle(path: Path) -> dict[str, Any]:
         return dict(_TorchFreeUnpickler(f).load())
 
 
-def resolve_clock_mhz(
+def build_time_converter(
     data: dict[str, Any],
     timings: np.ndarray,
     instructions: np.ndarray,
     clock_mhz_arg: Optional[float],
     global_ns_slot: int = DEFAULT_GLOBAL_NS,
-) -> tuple[float, str, Optional[float], str]:
-    """Return ``(scale_divisor, unit, clock_mhz, clock_source)`` for timestamp conversion."""
+    timer_meta_slot: int = DEFAULT_TIMER_META_SLOT,
+) -> tuple[Any, str, Optional[float], str]:
+    """Return ``(convert_fn(sm, raw_val), unit, clock_mhz, clock_source)``.
+
+    Automatically chooses between:
+    1. Native GPU-wide ``%globaltimer`` nanoseconds (``slot 127 == 0x4E53544D``)
+    2. Per-SM piecewise ``%globaltimer`` interpolation (``slot 68`` populated)
+    3. Explicit ``--clock-mhz``, CUDA event estimate, or raw ``clock64()`` cycles
+    """
     if clock_mhz_arg is not None:
         if clock_mhz_arg <= 0:
-            return 1.0, "cyc", None, "raw clock64() cycles"
-        return float(clock_mhz_arg), "µs", float(clock_mhz_arg), "explicit --clock-mhz"
+            return (lambda sm, raw: float(raw)), "cyc", None, "raw clock64() cycles"
+        scale = float(clock_mhz_arg)
+        return (lambda sm, raw: float(raw) / scale), "µs", float(clock_mhz_arg), "explicit --clock-mhz"
 
-    # Prefer built-in/custom %globaltimer slot if populated alongside clock64()
+    # Mode 1: Native GPU-wide synchronized %globaltimer (32-bit ns wrap-safe)
+    if timings.shape[-1] > timer_meta_slot:
+        valid_mask = instructions[:, :, 0] != 0
+        meta_vals = timings[:, :, timer_meta_slot][valid_mask]
+        if meta_vals.size > 0 and np.any((meta_vals & 0xFFFFFFFF) == TIMER_META_GLOBALTIMER_NS):
+            sample_slice = timings[:, :, :55][valid_mask]
+            nz_u32 = (sample_slice[sample_slice != 0]).astype(np.int64) & 0xFFFFFFFF
+            if nz_u32.size > 0:
+                ref = int(nz_u32[0])
+                deltas = ((nz_u32 - ref + (1 << 31)) % (1 << 32)) - (1 << 31)
+                base_u32 = (ref + int(deltas.min())) & 0xFFFFFFFF
+
+                def conv_globaltimer(sm: int, raw: int) -> float:
+                    val_u32 = int(raw) & 0xFFFFFFFF
+                    return float((val_u32 - base_u32) & 0xFFFFFFFF) / 1000.0
+
+                return conv_globaltimer, "µs", None, "GPU-wide %globaltimer (ns)"
+
+    # Mode 2: Per-SM piecewise %globaltimer interpolation (removes per-SM clock drift)
     if timings.shape[-1] > global_ns_slot:
-        ratios: list[float] = []
         num_sms = instructions.shape[0]
+        anchors: list[tuple[np.ndarray, np.ndarray]] = []
+        sm_mhzs: list[float] = []
+        has_anchors = False
         for sm in range(num_sms):
-            valid = np.where(instructions[sm, :, 0] != 0)[0]
-            if len(valid) == 0:
-                continue
-            li = int(valid[-1])
-            c_last = int(timings[sm, li, DEFAULT_CTRL_END])
-            ns_last = int(timings[sm, li, global_ns_slot])
-            if c_last > 0 and ns_last > 0:
-                ratios.append(c_last / (ns_last * 1e-3))
-            for idx in valid:
-                c2 = int(timings[sm, int(idx), DEFAULT_CTRL_END])
-                n2 = int(timings[sm, int(idx), global_ns_slot])
-                if c2 > 100_000 and n2 > 0:
-                    ratios.append(c2 / (n2 * 1e-3))
-        if ratios:
-            mhz = float(np.median(ratios))
-            return mhz, "µs", round(mhz, 2), "calibrated via %globaltimer"
+            xs = [0.0]
+            ys = [0.0]
+            for idx in range(instructions.shape[1]):
+                c = int(timings[sm, idx, DEFAULT_CTRL_END])
+                ns = int(timings[sm, idx, global_ns_slot])
+                if c > xs[-1] and ns > ys[-1] * 1000.0:
+                    xs.append(float(c))
+                    ys.append(ns / 1000.0)
+            xs_arr = np.array(xs, dtype=np.float64)
+            ys_arr = np.array(ys, dtype=np.float64)
+            anchors.append((xs_arr, ys_arr))
+            if len(xs_arr) >= 2 and ys_arr[-1] > 0:
+                has_anchors = True
+                sm_mhzs.append(float(xs_arr[-1] / ys_arr[-1]))
 
-    # Fall back to CUDA event total duration if recorded
+        if has_anchors and sm_mhzs:
+            median_mhz = float(np.median(sm_mhzs))
+
+            def conv_interp(sm: int, raw: int) -> float:
+                xs_arr, ys_arr = anchors[sm]
+                if len(xs_arr) < 2:
+                    return float(raw) / median_mhz
+                x = float(raw)
+                if x <= xs_arr[-1]:
+                    return float(np.interp(x, xs_arr, ys_arr))
+                dx = xs_arr[-1] - xs_arr[-2]
+                slope = (ys_arr[-1] - ys_arr[-2]) / dx if dx > 0 else (1.0 / median_mhz)
+                return float(ys_arr[-1] + (x - xs_arr[-1]) * slope)
+
+            return conv_interp, "µs", round(median_mhz, 2), "per-SM %globaltimer interpolation"
+
+    # Mode 3: CUDA event estimate or raw cycles
     ev_us = data.get("event_times_us")
     if ev_us:
         max_cyc = int(timings[:, :, DEFAULT_CTRL_END].max())
         last_us = float(ev_us[-1])
         if max_cyc > 0 and last_us > 0:
             mhz = max_cyc / last_us
-            return mhz, "µs", round(mhz, 2), "estimated via CUDA event"
+            return (lambda sm, raw: float(raw) / mhz), "µs", round(mhz, 2), "estimated via CUDA event"
 
-    return 1.0, "cyc", None, "raw clock64() cycles"
+    return (lambda sm, raw: float(raw)), "cyc", None, "raw clock64() cycles"
 
 
 def parse_layers_arg(layers_arg: Optional[str]) -> Optional[set[int]]:
@@ -224,20 +274,38 @@ def instr_iters_and_layer(row: np.ndarray) -> tuple[int, int]:
     return 1, -1
 
 
+def _span_or_zero(
+    sm: int, row: np.ndarray, start_slot: int, end_slot: int, convert_ts: Any
+) -> tuple[float, float, bool]:
+    s_raw = int(row[start_slot])
+    e_raw = int(row[end_slot])
+    if s_raw != 0 and e_raw != 0:
+        s_val = round(convert_ts(sm, s_raw), 2)
+        e_val = round(convert_ts(sm, e_raw), 2)
+        if e_val > s_val:
+            return s_val, e_val, True
+    return 0.0, 0.0, False
+
+
 def extract_timeline(
     data: dict[str, Any],
     clock_mhz_arg: Optional[float] = None,
     layers_arg: Optional[str] = None,
-    start_slot: int = DEFAULT_C0_START,
-    end_slot: int = DEFAULT_STORER_END,
+    default_view: str = "warp",
+    loader_start_slot: int = DEFAULT_LOADER_START,
+    loader_end_slot: int = DEFAULT_LOADER_END,
+    consumer_start_slot: int = DEFAULT_C0_START,
+    consumer_end_slot: int = DEFAULT_C0_END,
+    storer_start_slot: int = DEFAULT_STORER_START,
+    storer_end_slot: int = DEFAULT_STORER_END,
     gw_start_slot: int = DEFAULT_AT_GMEM_WAIT,
     gw_end_slot: int = DEFAULT_DONE_GMEM_WAIT,
     title: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Extract normalized timeline payload for the standalone HTML viewer."""
+    """Extract normalized 3-lane warp timeline payload for the standalone HTML viewer."""
     timings = np.asarray(data["timings"], dtype=np.int64)
     instructions = np.asarray(data["instructions"], dtype=np.int64)
-    scale, unit, clock_mhz, clock_source = resolve_clock_mhz(
+    convert_ts, unit, clock_mhz, clock_source = build_time_converter(
         data, timings, instructions, clock_mhz_arg
     )
     selected_layers = parse_layers_arg(layers_arg)
@@ -246,6 +314,8 @@ def extract_timeline(
     rows: list[list[Any]] = []
     op_counts: Counter[int] = Counter()
     layer_spans: dict[int, list[float]] = defaultdict(lambda: [float("inf"), float("-inf")])
+    all_starts: list[float] = []
+    all_ends: list[float] = []
 
     for sm in range(num_sms):
         for i in range(max_instrs):
@@ -258,35 +328,36 @@ def extract_timeline(
                 continue
 
             r = timings[sm, i]
-            s_raw = int(r[start_slot]) if int(r[start_slot]) > 0 else int(r[DEFAULT_CTRL_START])
-            e_raw = int(r[end_slot]) if int(r[end_slot]) > 0 else int(r[DEFAULT_CTRL_END])
-            if e_raw <= s_raw:
-                continue
+            l_s, l_e, l_ok = _span_or_zero(sm, r, loader_start_slot, loader_end_slot, convert_ts)
+            c_s, c_e, c_ok = _span_or_zero(sm, r, consumer_start_slot, consumer_end_slot, convert_ts)
+            s_s, s_e, s_ok = _span_or_zero(sm, r, storer_start_slot, storer_end_slot, convert_ts)
+            gw_s, gw_e, _ = _span_or_zero(sm, r, gw_start_slot, gw_end_slot, convert_ts)
 
-            gw_s_raw = int(r[gw_start_slot])
-            gw_e_raw = int(r[gw_end_slot])
-            if gw_s_raw > 0 and gw_e_raw > gw_s_raw:
-                gw_s = round(gw_s_raw / scale, 2)
-                gw_e = round(gw_e_raw / scale, 2)
-            else:
-                gw_s = 0.0
-                gw_e = 0.0
+            valid_pairs = [(v, e) for v, e, ok in ((l_s, l_e, l_ok), (c_s, c_e, c_ok), (s_s, s_e, s_ok)) if ok]
+            if not valid_pairs:
+                fb_s, fb_e, fb_ok = _span_or_zero(sm, r, DEFAULT_CTRL_START, DEFAULT_CTRL_END, convert_ts)
+                if not fb_ok:
+                    continue
+                c_s, c_e = fb_s, fb_e
+                valid_pairs = [(fb_s, fb_e)]
 
-            s_val = round(s_raw / scale, 2)
-            e_val = round(e_raw / scale, 2)
-            rows.append([sm, op, iters, s_val, gw_s, gw_e, e_val, layer])
+            rows.append([sm, op, iters, l_s, l_e, c_s, c_e, gw_s, gw_e, s_s, s_e, layer])
             op_counts[op] += 1
 
-            if s_val < layer_spans[layer][0]:
-                layer_spans[layer][0] = s_val
-            if e_val > layer_spans[layer][1]:
-                layer_spans[layer][1] = e_val
+            lo_t = min(v for v, _ in valid_pairs)
+            hi_t = max(e for _, e in valid_pairs)
+            all_starts.append(lo_t)
+            all_ends.append(hi_t)
+            if lo_t < layer_spans[layer][0]:
+                layer_spans[layer][0] = lo_t
+            if hi_t > layer_spans[layer][1]:
+                layer_spans[layer][1] = hi_t
 
     if not rows:
         raise ValueError("No valid timed non-noop instructions matched the filter.")
 
-    t_min = min(r[3] for r in rows)
-    t_max = max(r[6] for r in rows)
+    t_min = min(all_starts)
+    t_max = max(all_ends)
 
     layer_bounds = sorted(
         [[lyr, round(b[0], 2), round(b[1], 2)] for lyr, b in layer_spans.items()],
@@ -310,7 +381,8 @@ def extract_timeline(
 
     return {
         "meta": {
-            "title": title or "Megakernel Execution Timeline",
+            "title": title or "Megakernel Warp-Level Execution Timeline",
+            "defaultView": default_view,
             "numSms": int(num_sms),
             "totalOps": len(rows),
             "unit": unit,
@@ -471,6 +543,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       flex-shrink: 0;
     }
     .opbar-label { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-right: 2px; }
+    .sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; flex-shrink: 0; }
 
     .op-chip {
       display: inline-flex;
@@ -563,7 +636,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-size: 12px;
       font-variant-numeric: tabular-nums;
       flex-shrink: 0;
-      min-height: 34px;
+      min-height: 36px;
     }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .hint { color: var(--muted); font-size: 11px; }
@@ -577,6 +650,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <span class="badge" id="view-badge"></span>
     </div>
     <div class="controls">
+      <button class="btn" id="btn-view" title="Switch between 3-lane Warp view (Loader / Consumer / Storer) and 1-lane SM view"></button>
       <button class="btn" id="btn-zoom-in" title="Zoom in time (+)">Zoom +</button>
       <button class="btn" id="btn-zoom-out" title="Zoom out time (-)">Zoom −</button>
       <button class="btn" id="btn-sm-in" title="Zoom in SMs (fewer rows)">SM +</button>
@@ -592,6 +666,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div id="op-chips" style="display:flex; flex-wrap:wrap; align-items:center; gap:5px;"></div>
     <button class="btn" id="btn-ops-all" style="padding:3px 8px;">All</button>
     <button class="btn" id="btn-ops-none" style="padding:3px 8px;">Clear</button>
+    <div id="lane-group" style="display:flex; flex-wrap:wrap; align-items:center; gap:5px;">
+      <span class="sep"></span>
+      <span class="opbar-label">Warps:</span>
+      <div id="lane-chips" style="display:flex; flex-wrap:wrap; align-items:center; gap:5px;"></div>
+    </div>
     <label class="toggle-inline" title="Show toggled-off operators faintly at 6% opacity for context">
       <input type="checkbox" id="chk-ghost" />
       <span>Ghost hidden</span>
@@ -607,7 +686,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 
   <footer class="statusbar">
-    <div id="inspector">Hover any bar or SM row to inspect timings · Click an operator pill above to toggle · Double-click to solo</div>
+    <div id="inspector">Hover any warp bar to inspect Loader / Consumer / Storer spans · Click pills above to toggle · Double-click to solo</div>
     <div class="hint">Wheel: Zoom Time · Ctrl/Alt+Wheel: Zoom SMs · Drag: Pan (or Box Zoom w/ Shift / Drag toggle) · Keys: +/-/Arrows/0</div>
   </footer>
 
@@ -627,6 +706,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const BASE_T_MIN = Math.max(0, T_FULL_MIN - T_FULL_PAD);
     const BASE_T_MAX = T_FULL_MAX + T_FULL_PAD;
 
+    const ALL_LANES = [
+      { key: "L", name: "Loader (L)", shortName: "Loader" },
+      { key: "C", name: "Consumer (C)", shortName: "Consumer" },
+      { key: "S", name: "Storer (S)", shortName: "Storer" }
+    ];
+
     document.getElementById("doc-title").textContent = META.title;
     document.getElementById("meta-badges").textContent =
       `${NUM_SMS} SMs · ${META.totalOps.toLocaleString()} ops · ${META.layers.length} groups` +
@@ -641,20 +726,45 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     // State
+    let viewMode = META.defaultView === "sm" ? "sm" : "warp";
     let visibleOps = new Set(DATA.ops.map((o) => o.op));
     let visibleGwait = true;
+    let visibleLanes = new Set(["L", "C", "S"]);
     let ghostHidden = false;
     let boxZoomMode = false;
 
     let tViewMin = BASE_T_MIN;
     let tViewMax = BASE_T_MAX;
     let smViewMin = 0;
-    let smViewMax = NUM_SMS; // exclusive float [0..NUM_SMS]
+    let smViewMax = NUM_SMS;
 
     let hoverSm = null;
+    let hoverLane = null;
     let hoverRow = null;
     let hoverTime = null;
     let dragState = null;
+
+    function rowBounds(r) {
+      // r = [sm, op, iters, lS, lE, cS, cE, gwS, gwE, sS, sE, layer]
+      const starts = [];
+      const ends = [];
+      if (r[4] > r[3]) { starts.push(r[3]); ends.push(r[4]); }
+      if (r[6] > r[5]) { starts.push(r[5]); ends.push(r[6]); }
+      if (r[10] > r[9]) { starts.push(r[9]); ends.push(r[10]); }
+      if (!starts.length) return [0, 0];
+      return [Math.min(...starts), Math.max(...ends)];
+    }
+
+    function rowSmSpan(r) {
+      const cS = r[5], cE = r[6], sS = r[9], sE = r[10], lS = r[3], lE = r[4];
+      const sVal = cE > cS ? cS : (lE > lS ? lS : sS);
+      const eVal = sE > sS ? sE : (cE > cS ? cE : lE);
+      return [sVal, eVal];
+    }
+
+    function activeLaneList() {
+      return ALL_LANES.filter((l) => visibleLanes.has(l.key));
+    }
 
     function fmtNum(v, span) {
       if (span < 2) return v.toFixed(2);
@@ -700,7 +810,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         tViewMin = Math.max(BASE_T_MIN, tViewMax - tSpan);
       }
 
-      const minSmSpan = Math.min(NUM_SMS, 6);
+      const minSmSpan = Math.min(NUM_SMS, viewMode === "warp" ? 4 : 6);
       let smSpan = Math.max(minSmSpan, Math.min(NUM_SMS, smViewMax - smViewMin));
       if (smViewMin < 0) {
         smViewMin = 0;
@@ -717,9 +827,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const s1 = Math.min(NUM_SMS - 1, Math.ceil(smViewMax) - 1);
       document.getElementById("view-badge").textContent =
         `View: ${tViewMin.toFixed(1)} → ${tViewMax.toFixed(1)} ${UNIT} · SM ${s0}–${s1}`;
+      const viewBtn = document.getElementById("btn-view");
+      viewBtn.textContent = viewMode === "warp" ? "View: Warp (L/C/S)" : "View: SM (1-lane)";
+      viewBtn.className = viewMode === "warp" ? "btn btn-active" : "btn";
     }
 
-    // --- Clickable Operator Pills ---
+    // --- Clickable Operator & Warp-Lane Pills ---
     function renderOpChips() {
       const container = document.getElementById("op-chips");
       const allSelected = visibleOps.size === DATA.ops.length && visibleGwait;
@@ -786,6 +899,45 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         renderOpChips();
         drawMain();
       });
+
+      renderLaneChips();
+    }
+
+    function renderLaneChips() {
+      const group = document.getElementById("lane-group");
+      group.style.display = viewMode === "warp" ? "flex" : "none";
+      const container = document.getElementById("lane-chips");
+      const allLanesOn = visibleLanes.size === ALL_LANES.length;
+      container.innerHTML = ALL_LANES.map((l) => {
+        const active = visibleLanes.has(l.key);
+        const solo = active && visibleLanes.size === 1 && !allLanesOn;
+        return `
+          <button type="button" class="op-chip ${active ? "" : "is-off"} ${solo ? "is-solo" : ""}"
+                  data-lane="${l.key}" title="Click to toggle ${l.shortName} warp · Double-click to solo">
+            <span>${l.name}</span>
+          </button>
+        `;
+      }).join("");
+
+      container.querySelectorAll("button[data-lane]").forEach((btn) => {
+        const lane = btn.dataset.lane;
+        btn.addEventListener("click", () => {
+          if (visibleLanes.has(lane)) visibleLanes.delete(lane);
+          else visibleLanes.add(lane);
+          renderLaneChips();
+          drawMain();
+        });
+        btn.addEventListener("dblclick", (e) => {
+          e.preventDefault();
+          if (visibleLanes.size === 1 && visibleLanes.has(lane)) {
+            visibleLanes = new Set(["L", "C", "S"]);
+          } else {
+            visibleLanes = new Set([lane]);
+          }
+          renderLaneChips();
+          drawMain();
+        });
+      });
     }
 
     // --- Minimap ---
@@ -838,7 +990,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       });
 
-      // Dim outside current viewport
       const vx0 = xOf(tViewMin);
       const vx1 = xOf(tViewMax);
       ctx.fillStyle = fg;
@@ -847,7 +998,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (vx1 < padL + plotW) ctx.fillRect(vx1, 2, padL + plotW - vx1, cssH - 4);
       ctx.globalAlpha = 1.0;
 
-      // Active viewport frame
       ctx.strokeStyle = accent;
       ctx.lineWidth = 2;
       ctx.strokeRect(vx0, 2, Math.max(4, vx1 - vx0), cssH - 4);
@@ -870,6 +1020,55 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return mult * pow;
     }
 
+    function drawConsumerBar(ctx, xOf, y, barH, cS, cE, gwS, gwE, col, opOn, gwOn, gwaitPattern, gwaitCol, gwaitSoloMode, opColors, op, labelTxt, showText, padL, plotW, fg) {
+      const x0 = xOf(cS);
+      const x1 = xOf(cE);
+      const fullW = Math.max(1, x1 - x0);
+      const hasGw = gwE > gwS && gwS >= cS;
+
+      if (hasGw) {
+        const xg0 = xOf(gwS);
+        const xg1 = xOf(gwE);
+        const opAlpha = opOn ? 0.94 : (ghostHidden ? 0.06 : 0);
+        if (opAlpha > 0) {
+          ctx.globalAlpha = opAlpha;
+          ctx.fillStyle = col;
+          if (xg0 > x0) ctx.fillRect(x0, y, Math.max(1, xg0 - x0), barH);
+          if (x1 > xg1) ctx.fillRect(xg1, y, Math.max(1, x1 - xg1), barH);
+        }
+
+        const gwAlpha = gwOn ? 1.0 : (ghostHidden ? 0.06 : 0);
+        if (gwAlpha > 0) {
+          const gwW = Math.max(1.2, xg1 - xg0);
+          ctx.globalAlpha = gwAlpha;
+          ctx.fillStyle = gwaitPattern;
+          ctx.fillRect(xg0, y, gwW, barH);
+          if ((gwaitSoloMode || barH >= 6.5) && gwW >= 2) {
+            ctx.strokeStyle = gwaitCol;
+            ctx.lineWidth = 0.75;
+            ctx.strokeRect(xg0, y, gwW, barH);
+          }
+        }
+      } else {
+        const opAlpha = opOn ? 0.94 : (ghostHidden ? 0.06 : 0);
+        if (opAlpha > 0) {
+          ctx.globalAlpha = opAlpha;
+          ctx.fillStyle = col;
+          ctx.fillRect(x0, y, fullW, barH);
+        }
+      }
+
+      if (showText && opOn && fullW >= 42) {
+        const visX0 = Math.max(padL, x0);
+        const visX1 = Math.min(padL + plotW, x1);
+        if (visX1 - visX0 >= 42) {
+          ctx.globalAlpha = 0.95;
+          ctx.fillStyle = fg;
+          ctx.fillText(labelTxt, (visX0 + visX1) / 2, y + barH / 2);
+        }
+      }
+    }
+
     // --- Main Timeline Canvas ---
     function drawMain() {
       clampView();
@@ -890,6 +1089,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const fg = cssVar("--fg");
       const muted = cssVar("--muted");
       const border = cssVar("--border");
+      const surf2 = cssVar("--surface-2");
       const accent = cssVar("--accent");
       const gwaitCol = cssVar("--gwait");
       const gwaitStripe = cssVar("--gwait-stripe");
@@ -900,12 +1100,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, cssW, cssH);
 
-      const padL = 56, padR = 14, padT = 26, padB = 26;
-      const plotW = Math.max(10, cssW - padL - padR);
+      const padT = 26, padB = 26, padR = 14;
       const plotH = Math.max(10, cssH - padT - padB);
       const tSpan = tViewMax - tViewMin;
       const smSpan = smViewMax - smViewMin;
       const rowH = plotH / smSpan;
+      const showLaneAxisLabels = viewMode === "warp" && rowH >= 24 && activeLaneList().length > 0;
+      const padL = showLaneAxisLabels ? 74 : 56;
+      const plotW = Math.max(10, cssW - padL - padR);
 
       const xOf = (t) => padL + ((t - tViewMin) / tSpan) * plotW;
       const yOfSm = (sm) => padT + ((sm - smViewMin) / smSpan) * plotH;
@@ -964,7 +1166,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
       ctx.restore();
 
-      // Clip bars strictly to plot area
+      // Clip plot area for SM bands & bars
       ctx.save();
       ctx.beginPath();
       ctx.rect(padL, padT, plotW, plotH);
@@ -972,85 +1174,176 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       const smLo = Math.max(0, Math.floor(smViewMin));
       const smHi = Math.min(NUM_SMS - 1, Math.ceil(smViewMax) - 1);
-      const barH = Math.max(1.2, rowH - (rowH >= 6 ? 2 : (rowH >= 3 ? 0.6 : 0.25)));
       const gwaitSoloMode = visibleOps.size === 0 && visibleGwait;
-      const showText = rowH >= 11;
+      const lanes = activeLaneList();
 
       ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textBaseline = "middle";
       ctx.textAlign = "center";
 
-      for (let sm = smLo; sm <= smHi; sm++) {
-        const y = yOfSm(sm) + (rowH - barH) / 2;
-        const rows = bySm[sm];
-        for (let idx = 0; idx < rows.length; idx++) {
-          const r = rows[idx];
-          const op = r[1], sVal = r[3], gwS = r[4], gwE = r[5], eVal = r[6];
-          if (eVal < tViewMin || sVal > tViewMax) continue;
+      if (viewMode === "warp") {
+        // Subtle alternating SM row bands + dividers
+        for (let sm = smLo; sm <= smHi; sm++) {
+          const y0 = yOfSm(sm);
+          if (sm % 2 === 1 && rowH >= 4) {
+            ctx.fillStyle = surf2;
+            ctx.globalAlpha = 0.35;
+            ctx.fillRect(padL, y0, plotW, rowH);
+            ctx.globalAlpha = 1.0;
+          }
+          if (rowH >= 6 && sm > smLo) {
+            const yy = Math.round(y0) + 0.5;
+            ctx.strokeStyle = border;
+            ctx.globalAlpha = 0.55;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(padL, yy);
+            ctx.lineTo(padL + plotW, yy);
+            ctx.stroke();
+            ctx.globalAlpha = 1.0;
+          }
+        }
 
-          const opOn = visibleOps.has(op);
-          const hasGw = gwE > gwS && gwS >= sVal;
-          const gwOn = visibleGwait && (opOn || visibleOps.size === 0);
+        if (lanes.length > 0) {
+          const nL = lanes.length;
+          const subH = rowH / nL;
+          const barH = Math.max(1.0, subH - (subH >= 6 ? 1.8 : (subH >= 3 ? 0.5 : 0.2)));
+          const showText = subH >= 10;
 
-          if (!opOn && !(hasGw && gwOn) && !ghostHidden) continue;
+          for (let sm = smLo; sm <= smHi; sm++) {
+            const smY = yOfSm(sm);
+            const rows = bySm[sm];
+            for (let idx = 0; idx < rows.length; idx++) {
+              const r = rows[idx];
+              const [_, op, iters, lS, lE, cS, cE, gwS, gwE, sS, sE] = r;
+              const [bLo, bHi] = rowBounds(r);
+              if (bHi < tViewMin || bLo > tViewMax) continue;
 
-          const x0 = xOf(sVal);
-          const x1 = xOf(eVal);
-          const fullW = Math.max(1, x1 - x0);
-          const col = opColors[op] || muted;
+              const opOn = visibleOps.has(op);
+              const hasGw = gwE > gwS && gwS >= cS;
+              const gwOn = visibleGwait && (opOn || visibleOps.size === 0);
+              const col = opColors[op] || muted;
+              const txt = `${OP_META[op] ? OP_META[op].short : op} ${iters}`;
 
-          if (hasGw) {
-            const xg0 = xOf(gwS);
-            const xg1 = xOf(gwE);
-            const opAlpha = opOn ? 0.94 : (ghostHidden ? 0.06 : 0);
-            if (opAlpha > 0) {
-              ctx.globalAlpha = opAlpha;
-              ctx.fillStyle = col;
-              if (xg0 > x0) ctx.fillRect(x0, y, Math.max(1, xg0 - x0), barH);
-              if (x1 > xg1) ctx.fillRect(xg1, y, Math.max(1, x1 - xg1), barH);
-            }
+              for (let li = 0; li < nL; li++) {
+                const lane = lanes[li].key;
+                const y = smY + li * subH + (subH - barH) / 2;
 
-            const gwAlpha = gwOn ? 1.0 : (ghostHidden ? 0.06 : 0);
-            if (gwAlpha > 0) {
-              const gwW = Math.max(1.2, xg1 - xg0);
-              ctx.globalAlpha = gwAlpha;
-              ctx.fillStyle = gwaitPattern;
-              ctx.fillRect(xg0, y, gwW, barH);
-              if ((gwaitSoloMode || rowH >= 7) && gwW >= 2) {
-                ctx.strokeStyle = gwaitCol;
-                ctx.lineWidth = 0.75;
-                ctx.strokeRect(xg0, y, gwW, barH);
+                if (lane === "L" && lE > lS) {
+                  const opAlpha = opOn ? 0.94 : (ghostHidden ? 0.06 : 0);
+                  if (opAlpha > 0) {
+                    const x0 = xOf(lS), x1 = xOf(lE), w = Math.max(1, x1 - x0);
+                    ctx.globalAlpha = opAlpha;
+                    ctx.fillStyle = col;
+                    ctx.fillRect(x0, y, w, barH);
+                    if (showText && opOn && w >= 42) {
+                      const vx0 = Math.max(padL, x0), vx1 = Math.min(padL + plotW, x1);
+                      if (vx1 - vx0 >= 42) {
+                        ctx.globalAlpha = 0.95;
+                        ctx.fillStyle = fg;
+                        ctx.fillText(txt, (vx0 + vx1) / 2, y + barH / 2);
+                      }
+                    }
+                  }
+                } else if (lane === "C" && cE > cS) {
+                  if (opOn || (hasGw && gwOn) || ghostHidden) {
+                    drawConsumerBar(
+                      ctx, xOf, y, barH, cS, cE, gwS, gwE, col, opOn, gwOn,
+                      gwaitPattern, gwaitCol, gwaitSoloMode, opColors, op, txt,
+                      showText, padL, plotW, fg
+                    );
+                  }
+                } else if (lane === "S" && sE > sS) {
+                  const opAlpha = opOn ? 0.94 : (ghostHidden ? 0.06 : 0);
+                  if (opAlpha > 0) {
+                    const x0 = xOf(sS), x1 = xOf(sE), w = Math.max(1, x1 - x0);
+                    ctx.globalAlpha = opAlpha;
+                    ctx.fillStyle = col;
+                    ctx.fillRect(x0, y, w, barH);
+                    if (showText && opOn && w >= 42) {
+                      const vx0 = Math.max(padL, x0), vx1 = Math.min(padL + plotW, x1);
+                      if (vx1 - vx0 >= 42) {
+                        ctx.globalAlpha = 0.95;
+                        ctx.fillStyle = fg;
+                        ctx.fillText(txt, (vx0 + vx1) / 2, y + barH / 2);
+                      }
+                    }
+                  }
+                }
               }
             }
-          } else {
-            const opAlpha = opOn ? 0.94 : (ghostHidden ? 0.06 : 0);
-            if (opAlpha > 0) {
-              ctx.globalAlpha = opAlpha;
-              ctx.fillStyle = col;
-              ctx.fillRect(x0, y, fullW, barH);
-            }
           }
+          ctx.globalAlpha = 1.0;
 
-          if (showText && opOn && fullW >= 44) {
-            const visX0 = Math.max(padL, x0);
-            const visX1 = Math.min(padL + plotW, x1);
-            if (visX1 - visX0 >= 44) {
-              ctx.globalAlpha = 0.95;
-              ctx.fillStyle = fg;
-              const txt = `${OP_META[op] ? OP_META[op].short : op} ${r[2]}`;
-              ctx.fillText(txt, (visX0 + visX1) / 2, y + barH / 2);
+          // Highlight linked bars (L, C, S) of the hovered instruction
+          if (hoverRow !== null) {
+            const hSm = hoverRow[0];
+            if (hSm >= smLo && hSm <= smHi) {
+              const smY = yOfSm(hSm);
+              ctx.strokeStyle = fg;
+              ctx.lineWidth = 1.6;
+              for (let li = 0; li < nL; li++) {
+                const lane = lanes[li].key;
+                const sT = lane === "L" ? hoverRow[3] : (lane === "C" ? hoverRow[5] : hoverRow[9]);
+                const eT = lane === "L" ? hoverRow[4] : (lane === "C" ? hoverRow[6] : hoverRow[10]);
+                if (eT > sT) {
+                  const y = smY + li * subH + (subH - barH) / 2;
+                  const x0 = xOf(sT), x1 = xOf(eT);
+                  ctx.strokeRect(x0, y, Math.max(2, x1 - x0), barH);
+                }
+              }
             }
           }
         }
-      }
-      ctx.globalAlpha = 1.0;
+      } else {
+        // 1-lane SM view
+        const barH = Math.max(1.2, rowH - (rowH >= 6 ? 2 : (rowH >= 3 ? 0.6 : 0.25)));
+        const showText = rowH >= 11;
+        for (let sm = smLo; sm <= smHi; sm++) {
+          const y = yOfSm(sm) + (rowH - barH) / 2;
+          const rows = bySm[sm];
+          for (let idx = 0; idx < rows.length; idx++) {
+            const r = rows[idx];
+            const op = r[1], gwS = r[7], gwE = r[8];
+            const [sVal, eVal] = rowSmSpan(r);
+            if (eVal < tViewMin || sVal > tViewMax) continue;
 
-      // Hovered SM row outline
+            const opOn = visibleOps.has(op);
+            const hasGw = gwE > gwS && gwS >= sVal;
+            const gwOn = visibleGwait && (opOn || visibleOps.size === 0);
+            if (!opOn && !(hasGw && gwOn) && !ghostHidden) continue;
+
+            const col = opColors[op] || muted;
+            const txt = `${OP_META[op] ? OP_META[op].short : op} ${r[2]}`;
+            drawConsumerBar(
+              ctx, xOf, y, barH, sVal, eVal, gwS, gwE, col, opOn, gwOn,
+              gwaitPattern, gwaitCol, gwaitSoloMode, opColors, op, txt,
+              showText, padL, plotW, fg
+            );
+          }
+        }
+        ctx.globalAlpha = 1.0;
+
+        if (hoverRow !== null) {
+          const hSm = hoverRow[0];
+          if (hSm >= smLo && hSm <= smHi) {
+            const [sVal, eVal] = rowSmSpan(hoverRow);
+            const y = yOfSm(hSm) + (rowH - barH) / 2;
+            ctx.strokeStyle = fg;
+            ctx.lineWidth = 1.6;
+            ctx.strokeRect(xOf(sVal), y, Math.max(2, xOf(eVal) - xOf(sVal)), barH);
+          }
+        }
+      }
+
+      // Hovered SM band outline
       if (hoverSm !== null && hoverSm >= smViewMin - 1 && hoverSm <= smViewMax) {
         const hy = yOfSm(hoverSm);
         ctx.strokeStyle = fg;
-        ctx.lineWidth = 1.25;
+        ctx.globalAlpha = 0.45;
+        ctx.lineWidth = 1;
         ctx.strokeRect(padL, hy, plotW, Math.max(2, rowH));
+        ctx.globalAlpha = 1.0;
       }
 
       // Active box-zoom rubber band
@@ -1069,19 +1362,40 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       ctx.restore();
 
-      // Y-axis SM labels without overlap
+      // Y-axis SM & warp-lane labels without overlap
       ctx.fillStyle = muted;
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
-      ctx.font = "11px sans-serif";
-      const minGapPx = 14;
-      const smStep = Math.max(1, Math.ceil(minGapPx / rowH));
-      const cleanStep = smStep <= 1 ? 1 : (smStep <= 2 ? 2 : (smStep <= 5 ? 5 : (smStep <= 10 ? 10 : 20)));
-      const smStartLbl = Math.ceil(smLo / cleanStep) * cleanStep;
-      for (let sm = smStartLbl; sm <= smHi; sm += cleanStep) {
-        const cy = yOfSm(sm) + rowH / 2;
-        if (cy >= padT && cy <= padT + plotH) {
-          ctx.fillText(`SM ${sm}`, padL - 6, cy);
+      if (showLaneAxisLabels) {
+        const nL = lanes.length;
+        const subH = rowH / nL;
+        for (let sm = smLo; sm <= smHi; sm++) {
+          const cy = yOfSm(sm) + rowH / 2;
+          if (cy >= padT && cy <= padT + plotH) {
+            ctx.font = "bold 11px sans-serif";
+            ctx.fillStyle = fg;
+            ctx.fillText(`SM ${sm}`, padL - 22, cy);
+          }
+          ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillStyle = muted;
+          for (let li = 0; li < nL; li++) {
+            const ly = yOfSm(sm) + (li + 0.5) * subH;
+            if (ly >= padT + 4 && ly <= padT + plotH - 4) {
+              ctx.fillText(lanes[li].key, padL - 6, ly);
+            }
+          }
+        }
+      } else {
+        ctx.font = "11px sans-serif";
+        const minGapPx = 14;
+        const smStep = Math.max(1, Math.ceil(minGapPx / rowH));
+        const cleanStep = smStep <= 1 ? 1 : (smStep <= 2 ? 2 : (smStep <= 5 ? 5 : (smStep <= 10 ? 10 : 20)));
+        const smStartLbl = Math.ceil(smLo / cleanStep) * cleanStep;
+        for (let sm = smStartLbl; sm <= smHi; sm += cleanStep) {
+          const cy = yOfSm(sm) + rowH / 2;
+          if (cy >= padT && cy <= padT + plotH) {
+            ctx.fillText(`SM ${sm}`, padL - 6, cy);
+          }
         }
       }
 
@@ -1096,25 +1410,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function updateInspector() {
       const el = document.getElementById("inspector");
       if (hoverSm === null || hoverTime === null) {
-        el.innerHTML = "Hover any bar or SM row to inspect timings · Click an operator pill above to toggle · Double-click to solo";
+        el.innerHTML = "Hover any warp bar to inspect Loader / Consumer / Storer spans · Click pills above to toggle · Double-click to solo";
         return;
       }
+      const laneBadge = hoverLane
+        ? ` · <strong>${ALL_LANES.find((l) => l.key === hoverLane)?.shortName || hoverLane} warp</strong>`
+        : "";
       if (hoverRow) {
-        const [sm, op, iters, sVal, gwS, gwE, eVal, layer] = hoverRow;
+        const [sm, op, iters, lS, lE, cS, cE, gwS, gwE, sS, sE, layer] = hoverRow;
         const name = OP_META[op] ? OP_META[op].name : `Op_${op}`;
-        const dur = (eVal - sVal).toFixed(2);
         const gwDur = gwE > gwS ? (gwE - gwS).toFixed(2) : "0.00";
-        const gwDetail = gwE > gwS ? ` (${gwS.toFixed(2)}→${gwE.toFixed(2)})` : "";
+        const fmtSpan = (a, b) => (b > a ? `${a.toFixed(1)}→${b.toFixed(1)} (${(b - a).toFixed(2)}${UNIT})` : "—");
         el.innerHTML = `
-          <span class="mono"><strong>SM ${sm}</strong> · ${layerLabel(layer)} · <strong>${name}</strong> (${iters} it)</span>
-          <span class="mono"> · ${sVal.toFixed(2)} → ${eVal.toFixed(2)} ${UNIT} (dur <strong>${dur} ${UNIT}</strong>)</span>
-          <span class="mono"> · <strong style="color:var(--gwait)">gwait ${gwDur} ${UNIT}</strong>${gwDetail}</span>
-          <span class="mono muted"> · Cursor ${hoverTime.toFixed(2)} ${UNIT}</span>
+          <span class="mono"><strong>SM ${sm}</strong>${laneBadge} · ${layerLabel(layer)} · <strong>${name}</strong> (${iters} it)</span>
+          <span class="mono"> · <strong>L:</strong> ${fmtSpan(lS, lE)}</span>
+          <span class="mono"> · <strong>C:</strong> ${fmtSpan(cS, cE)} [<strong style="color:var(--gwait)">gw ${gwDur}${UNIT}</strong>]</span>
+          <span class="mono"> · <strong>S:</strong> ${fmtSpan(sS, sE)}</span>
+          <span class="mono muted"> · @ ${hoverTime.toFixed(2)}${UNIT}</span>
         `;
       } else {
         const count = bySm[hoverSm] ? bySm[hoverSm].length : 0;
         el.innerHTML = `
-          <span class="mono"><strong>SM ${hoverSm}</strong> (${count} ops total) · Cursor ${hoverTime.toFixed(2)} ${UNIT}</span>
+          <span class="mono"><strong>SM ${hoverSm}</strong>${laneBadge} (${count} ops total) · Cursor ${hoverTime.toFixed(2)} ${UNIT}</span>
         `;
       }
     }
@@ -1197,6 +1514,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (px < m.padL || px > m.padL + m.plotW || py < m.padT || py > m.padT + m.plotH) {
         if (hoverSm !== null) {
           hoverSm = null;
+          hoverLane = null;
           hoverRow = null;
           hoverTime = null;
           drawMain();
@@ -1206,18 +1524,41 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       const t = tViewMin + ((px - m.padL) / m.plotW) * m.tSpan;
-      const sm = Math.floor(smViewMin + ((py - m.padT) / m.plotH) * m.smSpan);
+      const smFloat = smViewMin + ((py - m.padT) / m.plotH) * m.smSpan;
+      const sm = Math.floor(smFloat);
+      const lanes = activeLaneList();
+      let laneKey = null;
+      if (viewMode === "warp" && lanes.length > 0) {
+        const frac = smFloat - sm;
+        const li = Math.min(lanes.length - 1, Math.max(0, Math.floor(frac * lanes.length)));
+        laneKey = lanes[li].key;
+      }
+
       let hit = null;
       if (sm >= 0 && sm < NUM_SMS) {
         const rows = bySm[sm];
         for (let i = 0; i < rows.length; i++) {
           const r = rows[i];
-          if (t >= r[3] && t <= r[6]) {
-            const opOn = visibleOps.has(r[1]);
-            const hasGw = r[5] > r[4];
-            if (opOn || (visibleGwait && hasGw && t >= r[4] && t <= r[5])) {
-              hit = r;
-              break;
+          const opOn = visibleOps.has(r[1]);
+          if (viewMode === "warp") {
+            if (!laneKey) continue;
+            const sT = laneKey === "L" ? r[3] : (laneKey === "C" ? r[5] : r[9]);
+            const eT = laneKey === "L" ? r[4] : (laneKey === "C" ? r[6] : r[10]);
+            if (eT > sT && t >= sT && t <= eT) {
+              const hasGw = r[8] > r[7];
+              if (opOn || (laneKey === "C" && visibleGwait && hasGw && t >= r[7] && t <= r[8])) {
+                hit = r;
+                break;
+              }
+            }
+          } else {
+            const [sT, eT] = rowSmSpan(r);
+            if (t >= sT && t <= eT) {
+              const hasGw = r[8] > r[7];
+              if (opOn || (visibleGwait && hasGw && t >= r[7] && t <= r[8])) {
+                hit = r;
+                break;
+              }
             }
           }
         }
@@ -1225,6 +1566,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else {
         hoverSm = null;
       }
+      hoverLane = laneKey;
       hoverRow = hit;
       hoverTime = t;
       drawMain();
@@ -1298,6 +1640,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       drawMain();
     }
 
+    document.getElementById("btn-view").addEventListener("click", () => {
+      viewMode = viewMode === "warp" ? "sm" : "warp";
+      hoverRow = null;
+      hoverLane = null;
+      renderLaneChips();
+      drawMain();
+      updateInspector();
+    });
     document.getElementById("btn-zoom-in").addEventListener("click", () => zoomTime(0.6));
     document.getElementById("btn-zoom-out").addEventListener("click", () => zoomTime(1 / 0.6));
     document.getElementById("btn-sm-in").addEventListener("click", () => zoomSms(0.65));
@@ -1320,6 +1670,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById("btn-ops-all").addEventListener("click", () => {
       visibleOps = new Set(DATA.ops.map((o) => o.op));
       visibleGwait = true;
+      visibleLanes = new Set(["L", "C", "S"]);
       renderOpChips();
       drawMain();
     });
@@ -1369,7 +1720,7 @@ def render_html(payload: dict[str, Any]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Export a standalone zoomable color-blind-friendly megakernel execution timeline HTML from a timing pickle."
+        description="Export a standalone zoomable color-blind-friendly megakernel warp/SM execution timeline HTML."
     )
     parser.add_argument("input", type=Path, help="Path to timings pickle (e.g., timings.pkl or timings_fine.pkl)")
     parser.add_argument(
@@ -1391,9 +1742,19 @@ def main() -> None:
         default=None,
         help="Optional layer filter like '1:2' or '0,1,-1' (default: all layers + LM head)",
     )
+    parser.add_argument(
+        "--view",
+        choices=["warp", "sm"],
+        default="warp",
+        help="Initial view mode: 3-lane 'warp' (Loader/Consumer/Storer) or 1-lane 'sm' (default: warp)",
+    )
     parser.add_argument("--title", type=str, default=None, help="Custom report title")
-    parser.add_argument("--start-slot", type=int, default=DEFAULT_C0_START, help="Start timing slot (default: 11 = C0_START)")
-    parser.add_argument("--end-slot", type=int, default=DEFAULT_STORER_END, help="End timing slot (default: 10 = STORER_END)")
+    parser.add_argument("--loader-start-slot", type=int, default=DEFAULT_LOADER_START, help="Loader start slot (default: 5)")
+    parser.add_argument("--loader-end-slot", type=int, default=DEFAULT_LOADER_END, help="Loader end slot (default: 6)")
+    parser.add_argument("--consumer-start-slot", type=int, default=DEFAULT_C0_START, help="Consumer start slot (default: 11)")
+    parser.add_argument("--consumer-end-slot", type=int, default=DEFAULT_C0_END, help="Consumer end slot (default: 12)")
+    parser.add_argument("--storer-start-slot", type=int, default=DEFAULT_STORER_START, help="Storer start slot (default: 9)")
+    parser.add_argument("--storer-end-slot", type=int, default=DEFAULT_STORER_END, help="Storer end slot (default: 10)")
     parser.add_argument("--gwait-start-slot", type=int, default=DEFAULT_AT_GMEM_WAIT, help="gwait start slot (default: 44)")
     parser.add_argument("--gwait-end-slot", type=int, default=DEFAULT_DONE_GMEM_WAIT, help="gwait end slot (default: 45)")
     args = parser.parse_args()
@@ -1404,8 +1765,13 @@ def main() -> None:
         data=data,
         clock_mhz_arg=args.clock_mhz,
         layers_arg=args.layers,
-        start_slot=args.start_slot,
-        end_slot=args.end_slot,
+        default_view=args.view,
+        loader_start_slot=args.loader_start_slot,
+        loader_end_slot=args.loader_end_slot,
+        consumer_start_slot=args.consumer_start_slot,
+        consumer_end_slot=args.consumer_end_slot,
+        storer_start_slot=args.storer_start_slot,
+        storer_end_slot=args.storer_end_slot,
         gw_start_slot=args.gwait_start_slot,
         gw_end_slot=args.gwait_end_slot,
         title=args.title,
@@ -1417,7 +1783,7 @@ def main() -> None:
     meta = payload["meta"]
     print(
         f"Exported {meta['totalOps']} ops across {meta['numSms']} SMs "
-        f"({len(meta['layers'])} layer groups, span {meta['tMin']:.2f} -> {meta['tMax']:.2f} {meta['unit']}, "
+        f"({len(meta['layers'])} layer groups, view={meta['defaultView']}, span {meta['tMin']:.2f} -> {meta['tMax']:.2f} {meta['unit']}, "
         f"clock={meta['clockMhz']} MHz [{meta['clockSource']}]) -> {out_path} ({len(html_text)} bytes)"
     )
 

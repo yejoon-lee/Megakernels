@@ -24,6 +24,12 @@ __device__ inline unsigned int get_smid() {
     return ret;
 }
 
+__device__ inline uint64_t get_globaltimer() {
+    uint64_t ret;
+    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(ret));
+    return ret;
+}
+
 __device__ inline unsigned int get_worker_id() {
     return get_smid();
     // return blockIdx.x;
@@ -189,9 +195,15 @@ template <typename config> struct state {
 
     __device__ inline void record(int event_id) {
         if constexpr (config::TIMING_RECORD_ENABLED) {
-            uint64_t current = clock64();
-            int diff = (int)(current - start_clock);
-            timing()[event_id] = diff;
+            if constexpr (config::TIMING_USE_GLOBALTIMER) {
+                uint32_t ns32 = static_cast<uint32_t>(get_globaltimer());
+                if (ns32 == 0) ns32 = 1; // reserve 0 for unrecorded slots
+                timing()[event_id] = static_cast<int>(ns32);
+            } else {
+                uint64_t current = clock64();
+                int diff = (int)(current - start_clock);
+                timing()[event_id] = diff;
+            }
         }
     }
 
@@ -244,6 +256,9 @@ constexpr int TEVENT_TRIPLES_START = 100;
 constexpr int TEVENT_TRIPLES_END = 110;
 constexpr int TEVENT_TRIPLES_STORE_START = 124;
 constexpr int TEVENT_TRIPLES_OUTPUT_READY = 125;
+
+constexpr int TEVENT_TIMER_META = 127;
+constexpr int TIMER_META_GLOBALTIMER_NS = 0x4E53544D; // 'NSTM'
 
 } // namespace megakernel
 
