@@ -1,6 +1,8 @@
 local/
 __pycache__/
 *.egg-info/
+reports/
+.agents/
 
 *.so
 *.i
