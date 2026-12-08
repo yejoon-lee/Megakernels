@@ -42,6 +42,7 @@ __device__ void inline store_timings_and_reset(int *timings,
     for (int i = kittens::laneid(); i < config::TIMING_WIDTH; i += kittens::WARP_THREADS) {
         timings[i] = 0;
     }
+    __syncwarp();
 #endif
 }
 

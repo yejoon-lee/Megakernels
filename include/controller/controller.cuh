@@ -48,18 +48,17 @@ __device__ void main_loop(const globals &g, ::megakernel::state<config> &kvms) {
             // TODO needed?
             kittens::warp::sync();
 
-            if (laneid == 0) {
-                if constexpr (config::TIMING_RECORD_ENABLED) {
+            if constexpr (config::TIMING_RECORD_ENABLED) {
+                if (laneid == 0) {
                     kvms.record(TEVENT_CONTROLLER_END);
                     if constexpr (config::TIMING_USE_GLOBALTIMER) {
                         kvms.timing()[TEVENT_TIMER_META] =
                             TIMER_META_GLOBALTIMER_NS;
                     }
-                    store_timings_and_reset<config, globals>(
-                        &kvms.all_instructions[kvms.instruction_ring]
-                             .timings[0],
-                        last_slot_instruction_index, g);
                 }
+                store_timings_and_reset<config, globals>(
+                    &kvms.all_instructions[kvms.instruction_ring].timings[0],
+                    last_slot_instruction_index, g);
             }
         }
 
@@ -157,18 +156,21 @@ __device__ void main_loop(const globals &g, ::megakernel::state<config> &kvms) {
 
         kvms.instruction_index = instruction_index;
         kvms.instruction_ring = instruction_ring;
-        // record using the current ring
-        if (laneid == 0) {
-            kvms.record(TEVENT_CONTROLLER_END);
-            if constexpr (config::TIMING_USE_GLOBALTIMER) {
-                kvms.timing()[TEVENT_TIMER_META] = TIMER_META_GLOBALTIMER_NS;
+        if constexpr (config::TIMING_RECORD_ENABLED) {
+            // record using the current ring
+            if (laneid == 0) {
+                kvms.record(TEVENT_CONTROLLER_END);
+                if constexpr (config::TIMING_USE_GLOBALTIMER) {
+                    kvms.timing()[TEVENT_TIMER_META] =
+                        TIMER_META_GLOBALTIMER_NS;
+                }
             }
-        }
 
-        // technically don't need to reset, whatevs?
-        store_timings_and_reset<config, globals>(
-            &kvms.all_instructions[instruction_ring].timings[0],
-            instruction_index, g);
+            // technically don't need to reset, whatevs?
+            store_timings_and_reset<config, globals>(
+                &kvms.all_instructions[instruction_ring].timings[0],
+                instruction_index, g);
+        }
     }
 }
 
