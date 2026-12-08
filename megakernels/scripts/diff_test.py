@@ -234,6 +234,10 @@ def main(config: ScriptConfig):
             "instructions": gmk.instructions.cpu(),
             "python_instructions": assigned_to_sms,
             "cost_per_sm": cost_per_sm,
+            "pos_id": pos_id,
+            "seq_len": seq_len,
+            "prompt_len": config.prompt_len,
+            "ntok": config.ntok,
         }
 
         print(f"Saving to {config.outfile}")
